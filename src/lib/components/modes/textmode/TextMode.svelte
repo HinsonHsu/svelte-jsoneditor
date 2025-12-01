@@ -73,7 +73,8 @@
     foldEffect,
     unfoldCode,
     unfoldAll,
-    foldNodeProp
+    foldNodeProp,
+    codeFolding
   } from '@codemirror/language'
   import {
     closeSearchPanel,
@@ -342,6 +343,103 @@
   function isUnfinished(node: SyntaxNode) {
     let ch = node.lastChild
     return ch && ch.to == node.to && ch.type.isError
+  }
+
+  // Prepare placeholder data by analyzing JSON content
+  function prepareFoldPlaceholder(
+    state: EditorState,
+    range: { from: number; to: number }
+  ): { text: string } | null {
+    try {
+      // Check what characters surround the folded region
+      const charBefore = range.from > 0 ? state.doc.sliceString(range.from - 1, range.from) : ''
+      const charAfter = range.to < state.doc.length ? state.doc.sliceString(range.to, range.to + 1) : ''
+      
+      debug('prepareFoldPlaceholder - charBefore:', charBefore, 'charAfter:', charAfter)
+      debug('prepareFoldPlaceholder - range:', range)
+      
+      // Check if we're folding an array or object based on the brackets
+      let isArray = false
+      let isObject = false
+      
+      if (charBefore === '[' && charAfter === ']') {
+        isArray = true
+      } else if (charBefore === '{' && charAfter === '}') {
+        isObject = true
+      } else {
+        // Fallback: look for brackets in the context
+        const textBefore = state.doc.sliceString(Math.max(0, range.from - 10), range.from)
+        const textAfter = state.doc.sliceString(range.to, Math.min(state.doc.length, range.to + 10))
+        
+        if (textBefore.includes('[') || textAfter.includes(']')) {
+          isArray = true
+        } else if (textBefore.includes('{') || textAfter.includes('}')) {
+          isObject = true
+        }
+      }
+      
+      debug('prepareFoldPlaceholder - isArray:', isArray, 'isObject:', isObject)
+      
+      if (!isArray && !isObject) {
+        return null
+      }
+      
+      // Try to get the complete JSON by including the brackets
+      const completeText = charBefore + state.doc.sliceString(range.from, range.to) + charAfter
+      
+      debug('prepareFoldPlaceholder - attempting to parse:', completeText.substring(0, 100))
+      
+      try {
+        const parsed = parser.parse(completeText)
+        
+        if (Array.isArray(parsed)) {
+          const result = { text: `${parsed.length}` }
+          debug('prepareFoldPlaceholder - array result:', result)
+          return result
+        } else if (parsed && typeof parsed === 'object') {
+          const keys = Object.keys(parsed)
+          const result = { text: `${keys.length}` }
+          debug('prepareFoldPlaceholder - object result:', result)
+          return result
+        }
+      } catch (parseErr) {
+        debug('prepareFoldPlaceholder - parse failed, using fallback counting:', parseErr)
+        
+        // Fallback: count items by heuristics
+        const foldedText = state.doc.sliceString(range.from, range.to)
+        
+        if (isArray) {
+          // For arrays: count commas + 1, but only if there's content
+          const trimmed = foldedText.trim()
+          if (trimmed.length === 0) {
+            return { text: '0' }
+          }
+          const commaCount = (foldedText.match(/,/g) || []).length + 1
+          return { text: `${commaCount}` }
+        } else if (isObject) {
+          // For objects: count property separators (:)
+          const colonCount = (foldedText.match(/:/g) || []).length
+          return { text: `${colonCount}` }
+        }
+      }
+    } catch (err) {
+      debug('prepareFoldPlaceholder - error:', err)
+    }
+    return null
+  }
+
+  // Create custom fold placeholder DOM that shows array/object length
+  function createFoldPlaceholderDOM(
+    view: EditorView,
+    onclick: (event: Event) => void,
+    prepared: { text: string } | null
+  ): HTMLElement {
+    debug('createFoldPlaceholderDOM called with prepared:', prepared)
+    const element = document.createElement('span')
+    element.textContent = prepared?.text || '...'
+    element.onclick = onclick
+    element.setAttribute('aria-label', prepared?.text || 'folded code')
+    return element
   }
 
   function getFoldRanges(
@@ -868,6 +966,10 @@
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightSpecialChars(),
+        codeFolding({
+          preparePlaceholder: prepareFoldPlaceholder,
+          placeholderDOM: createFoldPlaceholderDOM
+        }),
         foldGutter(),
         createCustomFoldService(), // custom fold service to handle folding
         drawSelection(),
